@@ -1,0 +1,112 @@
+# =============================================================================
+#  OIDA EtherNet/IP (CIP) — fingerprint of `oida ethernetip <IP> --enumerate-all`
+#
+#  Protocol folder : ethernet-ip/   |   Command : --enumerate-all (-a)
+#  SID range       : 9999960-9999980 (unique across the global set)
+#
+#  Design (same two-layer model as s7comm/ and OPC-UA/):
+#    * Atomic indicators  : one rule per invariant encapsulation operation that
+#      --enumerate-all always performs. Each sets an xbits flag, track ip_pair,
+#      expire 30s (EtherNet/IP discovery can span unconnected + session sockets).
+#      Atomic rules alert at priority 3 (single recon request) AND set the flag.
+#    * Correlation (9999970) : fires only when all atomic flags are set for the
+#      same ip_pair inside the window -> separates an OIDA scan from an HMI/EWS
+#      that happens to issue one ListIdentity. (priority 1)
+#
+#  Anchor: EtherNet/IP encapsulation command is a 2-byte little-endian field at
+#  offset 0 of the TCP request payload (port 44818).
+#      ListServices 0x0004 -> |04 00|   ListIdentity  0x0063 -> |63 00|
+#      ListInterfaces 0x0064 -> |64 00| RegisterSession 0x0065 -> |65 00|
+#      SendRRData   0x006F -> |6f 00|
+#  CIP Get_Attribute_Single service = 0x0e, logical class segment = 0x20.
+#
+#  !! CALIBRATE the content bytes against the real capture
+#     (enumerate-all/oida_enumerate_all.pcapng) before submitting the PR.
+#     See README.md for the tshark commands and the exact PDU sequence.
+# =============================================================================
+
+# --- Atomic 1 : ListIdentity (0x63) - unauthenticated device identity --------
+alert tcp any any -> $HOME_NET 44818 ( \
+    msg:"OIDA ENIP ListIdentity (0x63) device identity probe"; \
+    flow:to_server,established; \
+    content:"|63 00|"; offset:0; depth:2; \
+    xbits:set,enip.oida.identity,track ip_pair,expire 30; \
+    classtype:attempted-recon; priority:3; \
+    reference:url,getoida.dev/protocols/ethernetip/; \
+    metadata:mitre_tactic Discovery, mitre_technique T0888; \
+    sid:9999960; rev:1;)
+
+# --- Atomic 2 : RegisterSession (0x65) ---------------------------------------
+alert tcp any any -> $HOME_NET 44818 ( \
+    msg:"OIDA ENIP RegisterSession (0x65)"; \
+    flow:to_server,established; \
+    content:"|65 00|"; offset:0; depth:2; \
+    xbits:set,enip.oida.register,track ip_pair,expire 30; \
+    classtype:attempted-recon; priority:3; \
+    sid:9999961; rev:1;)
+
+# --- Atomic 3 : ListServices (0x04) ------------------------------------------
+alert tcp any any -> $HOME_NET 44818 ( \
+    msg:"OIDA ENIP ListServices (0x04)"; \
+    flow:to_server,established; \
+    content:"|04 00|"; offset:0; depth:2; \
+    xbits:set,enip.oida.services,track ip_pair,expire 30; \
+    classtype:attempted-recon; priority:3; \
+    sid:9999962; rev:1;)
+
+# --- Atomic 4 : ListInterfaces (0x64) ----------------------------------------
+alert tcp any any -> $HOME_NET 44818 ( \
+    msg:"OIDA ENIP ListInterfaces (0x64)"; \
+    flow:to_server,established; \
+    content:"|64 00|"; offset:0; depth:2; \
+    xbits:set,enip.oida.interfaces,track ip_pair,expire 30; \
+    classtype:attempted-recon; priority:3; \
+    sid:9999963; rev:1;)
+
+# --- Atomic 5 : CIP object enumeration (Get_Attribute_Single on class) -------
+# SendRRData (0x6f) carrying a CIP Get_Attribute_Single (service 0x0e) with a
+# logical class segment (0x20). This is OIDA's -e object walk inside -a.
+alert tcp any any -> $HOME_NET 44818 ( \
+    msg:"OIDA ENIP CIP object enumeration (Get_Attribute_Single)"; \
+    flow:to_server,established; \
+    content:"|6f 00|"; offset:0; depth:2; \
+    content:"|0e 03 20|"; distance:0; \
+    xbits:set,enip.oida.cipenum,track ip_pair,expire 30; \
+    classtype:attempted-recon; priority:3; \
+    reference:url,attack.mitre.org/techniques/T0846/; \
+    metadata:mitre_tactic Discovery, mitre_technique T0846; \
+    sid:9999964; rev:1;)
+
+# --- Correlation : the full --enumerate-all fingerprint ----------------------
+# Fires on the CIP object-enumeration packet only when identity + register +
+# services + interfaces were all seen for the same ip_pair. This is the OIDA
+# signature, not a single stray recon request.
+alert tcp any any -> $HOME_NET 44818 ( \
+    msg:"OIDA ENIP enumerate-all fingerprint (correlated recon)"; \
+    flow:to_server,established; \
+    content:"|6f 00|"; offset:0; depth:2; \
+    content:"|0e 03 20|"; distance:0; \
+    xbits:isset,enip.oida.identity,track ip_pair; \
+    xbits:isset,enip.oida.register,track ip_pair; \
+    xbits:isset,enip.oida.services,track ip_pair; \
+    xbits:isset,enip.oida.interfaces,track ip_pair; \
+    classtype:attempted-recon; priority:1; \
+    reference:url,getoida.dev/protocols/ethernetip/; \
+    metadata:mitre_tactic Discovery, mitre_technique T0846; \
+    sid:9999970; rev:1;)
+
+# --- (bonus, priority 2) dangerous op : oida ethernetip <IP> --cpu-stop ------
+# --cpu-stop sends a Metasploit multi_cip_command-derived raw payload over
+# SendRRData (0x6f). It needs its OWN capture to pin the CIP bytes: this is a
+# disabled placeholder. Capture `--cpu-stop --confirm` against the lab, read the
+# CIP service/path in Wireshark, fill the <...> content, then enable + move it to
+# its own subfolder (ethernet-ip/cpu-stop/) if you want it as a second command.
+#alert tcp any any -> $HOME_NET 44818 ( \
+#    msg:"OIDA ENIP CPU STOP (destructive, T0816 Device Shutdown)"; \
+#    flow:to_server,established; \
+#    content:"|6f 00|"; offset:0; depth:2; \
+#    content:"|<CIP stop service+path>|"; distance:0; \
+#    classtype:attempted-dos; priority:2; \
+#    reference:url,attack.mitre.org/techniques/T0816/; \
+#    metadata:mitre_tactic Inhibit-Response-Function, mitre_technique T0816; \
+#    sid:9999975; rev:1;)
